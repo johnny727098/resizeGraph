@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>批次圖片壓縮工具</title>
+<style>
+  :root { --bd:#d9dce1; --fg:#1f2328; --mute:#656d76; --accent:#2563eb; --ok:#15803d; --err:#b91c1c; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: "Microsoft JhengHei", "PingFang TC", system-ui, sans-serif; color:var(--fg); background:#f6f7f9; }
+  main { max-width: 1040px; margin: 0 auto; padding: 32px 20px 60px; }
+  h1 { font-size: 24px; margin: 0 0 6px; }
+  .sub { color: var(--mute); margin: 0 0 24px; font-size: 14px; }
+  .settings { display:flex; flex-wrap:wrap; gap:16px 24px; background:#fff; border:1px solid var(--bd); border-radius:8px; padding:16px 20px; margin-bottom:16px; }
+  .settings label { display:flex; flex-direction:column; gap:6px; font-size:13px; color:var(--mute); }
+  .settings label.chk { flex-direction:row; align-items:center; align-self:flex-end; gap:6px; color:var(--fg); }
+  .settings input[type=number], .settings select { width:150px; padding:6px 8px; border:1px solid var(--bd); border-radius:6px; font-size:14px; color:var(--fg); }
+  #drop { border:2px dashed #b6bcc6; border-radius:8px; background:#fff; padding:40px 20px; text-align:center; color:var(--mute); transition: background .15s, border-color .15s; }
+  #drop.over { background:#eef4ff; border-color:var(--accent); }
+  button { font: inherit; font-size:14px; padding:7px 14px; border-radius:6px; border:1px solid var(--bd); background:#fff; color:var(--fg); cursor:pointer; }
+  button:hover:not(:disabled) { background:#f0f2f5; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button.primary:hover:not(:disabled) { background:#1d4ed8; }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  .bar { display:flex; align-items:center; gap:10px; margin:20px 0 10px; }
+  #summary { flex:1; font-size:14px; color:var(--mute); }
+  table { width:100%; border-collapse:collapse; background:#fff; border:1px solid var(--bd); border-radius:8px; overflow:hidden; font-size:13px; }
+  th, td { padding:8px 10px; border-bottom:1px solid #eceef1; text-align:left; vertical-align:middle; }
+  th { background:#f3f4f6; font-weight:600; color:var(--mute); }
+  td.num { text-align:right; font-variant-numeric: tabular-nums; white-space:nowrap; }
+  td.name { word-break:break-all; max-width:260px; }
+  img.thumb { width:56px; height:56px; object-fit:cover; border-radius:4px; background:#eee; display:block; }
+  .st-ok { color:var(--ok); } .st-err { color:var(--err); } .st-wait { color:var(--mute); }
+  .empty td { text-align:center; color:var(--mute); padding:24px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>批次圖片壓縮工具</h1>
+  <p class="sub">將圖片壓縮至指定檔案大小以內。所有處理皆在本機瀏覽器內完成，不會上傳任何檔案。</p>
+
+  <section class="settings">
+    <label>檔案大小上限（KB）
+      <input id="maxKB" type="number" value="500" min="20" step="10">
+    </label>
+    <label>最長邊上限（像素，0 為不限）
+      <input id="maxSide" type="number" value="0" min="0" step="100">
+    </label>
+    <label>輸出格式
+      <select id="format">
+        <option value="image/jpeg">JPG</option>
+        <option value="image/webp">WebP</option>
+      </select>
+    </label>
+    <label class="chk"><input type="checkbox" id="keepSmall" checked>原檔已符合條件時保留原檔</label>
+  </section>
+
+  <div id="drop">
+    將圖片拖曳至此區域，或&nbsp;<button type="button" id="pick">選擇檔案</button>
+    <input type="file" id="fileInput" accept="image/*" multiple hidden>
+    <div style="margin-top:8px;font-size:12px">支援 JPG、PNG、WebP、GIF、BMP。設定變更僅套用於之後加入的圖片。</div>
+  </div>
+
+  <div class="bar">
+    <span id="summary">尚未加入圖片</span>
+    <button type="button" id="clear">清除清單</button>
+    <button type="button" id="dlAll" class="primary" disabled>下載全部（ZIP）</button>
+  </div>
+
+  <table>
+    <thead>
+      <tr><th>預覽</th><th>檔名</th><th class="num">原始大小</th><th class="num">原始尺寸</th><th class="num">壓縮後大小</th><th class="num">壓縮後尺寸</th><th>狀態</th><th></th></tr>
+    </thead>
+    <tbody id="list"><tr class="empty"><td colspan="8">清單為空</td></tr></tbody>
+  </table>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const items = [];          // { file, row, status, blob, outName, origW, origH }
+const usedNames = new Set();
+let queue = Promise.resolve();
+
+const fmtSize = b => b >= 1048576 ? (b / 1048576).toFixed(2) + ' MB' : (b / 1024).toFixed(1) + ' KB';
+const EXT = { 'image/jpeg': '.jpg', 'image/webp': '.webp' };
+
+// ---------- 加入檔案 ----------
+$('pick').onclick = () => $('fileInput').click();
+$('fileInput').onchange = e => { addFiles(e.target.files); e.target.value = ''; };
+const drop = $('drop');
+['dragenter', 'dragover'].forEach(t => drop.addEventListener(t, e => { e.preventDefault(); drop.classList.add('over'); }));
+['dragleave', 'drop'].forEach(t => drop.addEventListener(t, e => { e.preventDefault(); drop.classList.remove('over'); }));
+drop.addEventListener('drop', e => addFiles(e.dataTransfer.files));
+
+function addFiles(fileList) {
+  const opts = {
+    limit: Math.max(20, Number($('maxKB').value) || 500) * 1000,   // 以 1000 為單位，同時滿足 KB 的兩種算法
+    maxSide: Math.max(0, Number($('maxSide').value) || 0),
+    type: $('format').value,
+    keepSmall: $('keepSmall').checked,
+  };
+  const files = [...fileList].filter(f => f.type.startsWith('image/') || /\.(jpe?g|png|webp|gif|bmp)$/i.test(f.name));
+  if (!files.length) return;
+  if (!items.length) $('list').innerHTML = '';
+  for (const file of files) {
+    const item = { file, status: 'wait' };
+    item.row = makeRow(item);
+    items.push(item);
+    // 逐張處理，避免同時解碼多張大圖耗盡記憶體
+    queue = queue.then(() => processItem(item, opts));
+  }
+  updateSummary();
+}
+
+function makeRow(item) {
+  const tr = document.createElement('tr');
+  tr.innerHTML = `<td><img class="thumb" alt=""></td><td class="name"></td>
+    <td class="num">${fmtSize(item.file.size)}</td><td class="num o-dim">—</td>
+    <td class="num r-size">—</td><td class="num r-dim">—</td>
+    <td class="st st-wait">等待中</td><td><button type="button" class="dl" disabled>下載</button></td>`;
+  tr.querySelector('.name').textContent = item.file.name;
+  $('list').appendChild(tr);
+  tr.querySelector('.dl').onclick = () => saveBlob(item.blob, item.outName);
+  return tr;
+}
+
+// ---------- 壓縮 ----------
+async function processItem(item, opts) {
+  const tr = item.row, st = tr.querySelector('.st');
+  st.textContent = '處理中';
+  try {
+    const bmp = await createImageBitmap(item.file);
+    item.origW = bmp.width; item.origH = bmp.height;
+    tr.querySelector('.o-dim').textContent = `${bmp.width}×${bmp.height}`;
+
+    const fitsSide = !opts.maxSide || Math.max(bmp.width, bmp.height) <= opts.maxSide;
+    let result;
+    if (opts.keepSmall && fitsSide && item.file.size <= opts.limit) {
+      result = { blob: item.file, w: bmp.width, h: bmp.height, kept: true };
+    } else {
+      result = await compress(bmp, opts);
+    }
+    bmp.close();
+
+    item.blob = result.blob;
+    item.outName = uniqueName(result.kept ? item.file.name : baseName(item.file.name) + EXT[opts.type]);
+    item.status = 'ok';
+    tr.querySelector('.thumb').src = URL.createObjectURL(result.blob);
+    tr.querySelector('.r-size').textContent = fmtSize(result.blob.size);
+    tr.querySelector('.r-dim').textContent = `${result.w}×${result.h}`;
+    st.textContent = result.kept ? '完成（保留原檔）' : '完成';
+    st.className = 'st st-ok';
+    tr.querySelector('.dl').disabled = false;
+  } catch (err) {
+    item.status = 'err';
+    st.textContent = '失敗：' + (err.userMsg || '無法讀取此圖片格式');
+    st.className = 'st st-err';
+    console.error(item.file.name, err);
+  }
+  updateSummary();
+}
+
+async function compress(bmp, { limit, maxSide, type }) {
+  let w = bmp.width, h = bmp.height;
+  if (maxSide && Math.max(w, h) > maxSide) {
+    const s = maxSide / Math.max(w, h);
+    w = Math.round(w * s); h = Math.round(h * s);
+  }
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d');
+  const QMAX = 0.92, QMIN = 0.5;
+
+  for (let round = 0; round < 15; round++) {
+    canvas.width = w; canvas.height = h;
+    // JPG 不支援透明，先鋪白底，避免 PNG 透明區變黑
+    if (type === 'image/jpeg') { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, w, h); }
+    else ctx.clearRect(0, 0, w, h);
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(bmp, 0, 0, w, h);
+
+    const hiBlob = await encode(canvas, type, QMAX);
+    if (hiBlob.size <= limit) return { blob: hiBlob, w, h };
+
+    const loBlob = await encode(canvas, type, QMIN);
+    if (loBlob.size <= limit) {
+      // 在可接受的畫質區間內二分搜尋，取符合上限的最高畫質
+      let lo = QMIN, hi = QMAX, best = loBlob;
+      for (let i = 0; i < 6; i++) {
+        const mid = (lo + hi) / 2;
+        const b = await encode(canvas, type, mid);
+        if (b.size <= limit) { best = b; lo = mid; } else hi = mid;
+      }
+      return { blob: best, w, h };
+    }
+    // 最低畫質仍超過上限：依檔案大小比例估算縮小倍率後重試
+    const scale = Math.min(0.9, Math.max(0.5, Math.sqrt(limit / loBlob.size) * 0.95));
+    w = Math.max(1, Math.round(w * scale)); h = Math.max(1, Math.round(h * scale));
+  }
+  const e = new Error('cannot reach limit'); e.userMsg = '無法壓縮至指定大小'; throw e;
+}
+
+function encode(canvas, type, quality) {
+  return new Promise((resolve, reject) => canvas.toBlob(b => {
+    if (!b) return reject(new Error('toBlob failed'));
+    if (b.type !== type) { const e = new Error('unsupported'); e.userMsg = '此瀏覽器不支援輸出此格式'; return reject(e); }
+    resolve(b);
+  }, type, quality));
+}
+
+const baseName = n => n.replace(/\.[^.]+$/, '');
+function uniqueName(name) {
+  let out = name, i = 2;
+  const m = name.match(/^(.*?)(\.[^.]+)?$/);
+  while (usedNames.has(out.toLowerCase())) out = `${m[1]}_${i++}${m[2] || ''}`;
+  usedNames.add(out.toLowerCase());
+  return out;
+}
+
+// ---------- 摘要與清單操作 ----------
+function updateSummary() {
+  const ok = items.filter(i => i.status === 'ok');
+  const err = items.filter(i => i.status === 'err').length;
+  const pending = items.length - ok.length - err;
+  if (!items.length) { $('summary').textContent = '尚未加入圖片'; $('dlAll').disabled = true; return; }
+  const before = ok.reduce((s, i) => s + i.file.size, 0);
+  const after = ok.reduce((s, i) => s + i.blob.size, 0);
+  let t = `共 ${items.length} 張，完成 ${ok.length} 張`;
+  if (err) t += `，失敗 ${err} 張`;
+  if (pending) t += `，處理中 ${pending} 張`;
+  if (ok.length) t += `；合計 ${fmtSize(before)} → ${fmtSize(after)}`;
+  $('summary').textContent = t;
+  $('dlAll').disabled = pending > 0 || ok.length === 0;
+}
+
+$('clear').onclick = async () => {
+  await queue;
+  items.forEach(i => { const s = i.row.querySelector('.thumb').src; if (s) URL.revokeObjectURL(s); });
+  items.length = 0; usedNames.clear();
+  $('list').innerHTML = '<tr class="empty"><td colspan="8">清單為空</td></tr>';
+  updateSummary();
+};
+
+$('dlAll').onclick = async () => {
+  const ok = items.filter(i => i.status === 'ok');
+  if (ok.length === 1) return saveBlob(ok[0].blob, ok[0].outName);
+  $('dlAll').disabled = true;
+  try {
+    const zip = await buildZip(ok.map(i => ({ name: i.outName, blob: i.blob })));
+    const d = new Date(), p = n => String(n).padStart(2, '0');
+    saveBlob(zip, `壓縮圖片_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}.zip`);
+  } finally { updateSummary(); }
+};
+
+function saveBlob(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+
+// ---------- ZIP（不壓縮的儲存模式；圖片本身已壓縮，再壓縮無效益） ----------
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; }
+  return t;
+})();
+function crc32(bytes) {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+async function buildZip(files) {
+  const enc = new TextEncoder(), parts = [], central = [];
+  const d = new Date();
+  const dosTime = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1);
+  const dosDate = ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+  let offset = 0;
+  for (const f of files) {
+    const data = new Uint8Array(await f.blob.arrayBuffer());
+    const name = enc.encode(f.name), crc = crc32(data);
+    const lh = new DataView(new ArrayBuffer(30));
+    lh.setUint32(0, 0x04034b50, true); lh.setUint16(4, 20, true);
+    lh.setUint16(6, 0x0800, true);            // 旗標：檔名為 UTF-8，中文檔名才不會亂碼
+    lh.setUint16(8, 0, true); lh.setUint16(10, dosTime, true); lh.setUint16(12, dosDate, true);
+    lh.setUint32(14, crc, true); lh.setUint32(18, data.length, true); lh.setUint32(22, data.length, true);
+    lh.setUint16(26, name.length, true); lh.setUint16(28, 0, true);
+    parts.push(lh, name, data);
+
+    const ch = new DataView(new ArrayBuffer(46));
+    ch.setUint32(0, 0x02014b50, true); ch.setUint16(4, 20, true); ch.setUint16(6, 20, true);
+    ch.setUint16(8, 0x0800, true); ch.setUint16(10, 0, true); ch.setUint16(12, dosTime, true); ch.setUint16(14, dosDate, true);
+    ch.setUint32(16, crc, true); ch.setUint32(20, data.length, true); ch.setUint32(24, data.length, true);
+    ch.setUint16(28, name.length, true); ch.setUint32(42, offset, true);
+    central.push(ch, name);
+    offset += 30 + name.length + data.length;
+  }
+  const cdSize = central.reduce((s, p) => s + p.byteLength, 0);
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true);
+  end.setUint16(8, files.length, true); end.setUint16(10, files.length, true);
+  end.setUint32(12, cdSize, true); end.setUint32(16, offset, true);
+  return new Blob([...parts, ...central, end], { type: 'application/zip' });
+}
+</script>
+</body>
+</html>
